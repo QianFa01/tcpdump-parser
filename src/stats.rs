@@ -14,19 +14,19 @@ pub struct Stats {
     pub top_destinations: Vec<(String, usize)>,
     pub top_ports: Vec<(u16, usize)>,
     pub protocol_distribution: HashMap<String, usize>,
-    pub connections: Vec<Connection>,
+    pub connections: Vec<BidirectionalConnection>,
     pub flag_stats: FlagStats,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Connection {
-    pub source_ip: String,
-    pub dest_ip: String,
-    pub source_port: Option<u16>,
-    pub dest_port: Option<u16>,
+pub struct BidirectionalConnection {
+    pub endpoint_a: String,
+    pub endpoint_b: String,
     pub protocol: String,
     pub packet_count: usize,
     pub total_bytes: usize,
+    pub packets_a_to_b: usize,
+    pub packets_b_to_a: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +70,7 @@ impl StatsBuilder {
     }
     
     fn count_protocol(&self, protocol: Protocol) -> usize {
-        self.packets.iter().filter(|p| matches!(p.protocol, ref p if std::mem::discriminant(p) == std::mem::discriminant(&protocol))).count()
+        self.packets.iter().filter(|p| p.protocol == protocol).count()
     }
     
     fn count_other_protocols(&self) -> usize {
@@ -130,54 +130,66 @@ impl StatsBuilder {
     
     fn protocol_distribution(&self) -> HashMap<String, usize> {
         let mut dist = HashMap::new();
-        
+
         for packet in &self.packets {
-            let key = match &packet.protocol {
-                Protocol::TCP => "TCP".to_string(),
-                Protocol::UDP => "UDP".to_string(),
-                Protocol::ICMP => "ICMP".to_string(),
-                Protocol::Other(name) => name.clone(),
-            };
+            let key = packet.protocol.to_string();
             *dist.entry(key).or_insert(0) += 1;
         }
-        
+
         dist
     }
     
-    fn analyze_connections(&self) -> Vec<Connection> {
-        let mut connections: HashMap<String, Connection> = HashMap::new();
-        
+    fn analyze_connections(&self) -> Vec<BidirectionalConnection> {
+        let mut connections: HashMap<String, BidirectionalConnection> = HashMap::new();
+
         for packet in &self.packets {
-            let key = format!(
-                "{}:{}-{}:{}",
+            let src_ep = format!(
+                "{}:{}",
                 packet.source_ip,
-                packet.source_port.unwrap_or(0),
+                packet.source_port.unwrap_or(0)
+            );
+            let dst_ep = format!(
+                "{}:{}",
                 packet.dest_ip,
                 packet.dest_port.unwrap_or(0)
             );
-            
+
+            // Canonical key: sort endpoints so A->B and B->A share a key
+            let (key, is_forward) = if src_ep <= dst_ep {
+                (format!("{}|{}", src_ep, dst_ep), true)
+            } else {
+                (format!("{}|{}", dst_ep, src_ep), false)
+            };
+
             connections
                 .entry(key)
                 .and_modify(|conn| {
                     conn.packet_count += 1;
                     conn.total_bytes += packet.length;
+                    if is_forward {
+                        conn.packets_a_to_b += 1;
+                    } else {
+                        conn.packets_b_to_a += 1;
+                    }
                 })
-                .or_insert(Connection {
-                    source_ip: packet.source_ip.to_string(),
-                    dest_ip: packet.dest_ip.to_string(),
-                    source_port: packet.source_port,
-                    dest_port: packet.dest_port,
-                    protocol: match &packet.protocol {
-                        Protocol::TCP => "TCP",
-                        Protocol::UDP => "UDP",
-                        Protocol::ICMP => "ICMP",
-                        Protocol::Other(_) => "Other",
-                    }.to_string(),
-                    packet_count: 1,
-                    total_bytes: packet.length,
+                .or_insert_with(|| {
+                    let (ea, eb) = if src_ep <= dst_ep {
+                        (src_ep.clone(), dst_ep.clone())
+                    } else {
+                        (dst_ep.clone(), src_ep.clone())
+                    };
+                    BidirectionalConnection {
+                        endpoint_a: ea,
+                        endpoint_b: eb,
+                        protocol: packet.protocol.to_string(),
+                        packet_count: 1,
+                        total_bytes: packet.length,
+                        packets_a_to_b: if is_forward { 1 } else { 0 },
+                        packets_b_to_a: if is_forward { 0 } else { 1 },
+                    }
                 });
         }
-        
+
         let mut conn_vec: Vec<_> = connections.into_values().collect();
         conn_vec.sort_by(|a, b| b.packet_count.cmp(&a.packet_count));
         conn_vec.into_iter().take(20).collect()
@@ -205,5 +217,59 @@ impl StatsBuilder {
         }
         
         stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::TcpdumpParser;
+
+    fn parse_sample() -> Vec<crate::parser::Packet> {
+        let parser = TcpdumpParser::new();
+        let content = std::fs::read_to_string("sample.txt").unwrap();
+        parser.parse_file(&content).unwrap()
+    }
+
+    #[test]
+    fn test_total_packets() {
+        let packets = parse_sample();
+        let stats = StatsBuilder::new(packets).build();
+        assert_eq!(stats.total_packets, 25);
+    }
+
+    #[test]
+    fn test_protocol_counts() {
+        let packets = parse_sample();
+        let stats = StatsBuilder::new(packets).build();
+        assert_eq!(stats.tcp_packets, 20);
+        assert_eq!(stats.udp_packets, 3);
+        assert_eq!(stats.icmp_packets, 2);
+        assert_eq!(stats.other_packets, 0);
+    }
+
+    #[test]
+    fn test_bidirectional_connections() {
+        let packets = parse_sample();
+        let stats = StatsBuilder::new(packets).build();
+        let tcp_conns: Vec<_> = stats.connections.iter()
+            .filter(|c| c.protocol == "TCP")
+            .collect();
+        assert_eq!(tcp_conns.len(), 3);
+    }
+
+    #[test]
+    fn test_flag_stats() {
+        let packets = parse_sample();
+        let stats = StatsBuilder::new(packets).build();
+        assert!(stats.flag_stats.syn_count > 0);
+        assert!(stats.flag_stats.ack_count > 0);
+    }
+
+    #[test]
+    fn test_top_ports() {
+        let packets = parse_sample();
+        let stats = StatsBuilder::new(packets).build();
+        assert!(!stats.top_ports.is_empty());
     }
 }

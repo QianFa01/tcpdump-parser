@@ -44,6 +44,7 @@ struct Args {
 }
 
 fn main() -> Result<()> {
+    env_logger::init();
     let args = Args::parse();
     
     let content = if let Some(ref input_path) = args.input {
@@ -61,15 +62,8 @@ fn main() -> Result<()> {
     }
     
     if let Some(ref proto) = args.protocol {
-        let proto_upper = proto.to_uppercase();
-        packets.retain(|p| {
-            matches!(
-                (proto_upper.as_str(), &p.protocol),
-                ("TCP", parser::Protocol::TCP) |
-                ("UDP", parser::Protocol::UDP) |
-                ("ICMP", parser::Protocol::ICMP)
-            )
-        });
+        let filter_proto: parser::Protocol = proto.parse().unwrap();
+        packets.retain(|p| p.protocol == filter_proto);
     }
     
     if let Some(ref src) = args.source {

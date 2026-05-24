@@ -1,8 +1,10 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
 use chrono::{DateTime, NaiveTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr};
+use std::fmt;
+use std::net::IpAddr;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Packet {
@@ -17,12 +19,35 @@ pub struct Packet {
     pub info: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Protocol {
     TCP,
     UDP,
     ICMP,
     Other(String),
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Protocol::TCP => write!(f, "TCP"),
+            Protocol::UDP => write!(f, "UDP"),
+            Protocol::ICMP => write!(f, "ICMP"),
+            Protocol::Other(name) => write!(f, "{}", name),
+        }
+    }
+}
+
+impl FromStr for Protocol {
+    type Err = std::convert::Infallible;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_uppercase().as_str() {
+            "TCP" => Ok(Protocol::TCP),
+            "UDP" => Ok(Protocol::UDP),
+            "ICMP" => Ok(Protocol::ICMP),
+            other => Ok(Protocol::Other(other.to_string())),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,27 +60,29 @@ pub struct TcpFlags {
     pub urg: bool,
 }
 
-impl TcpFlags {
-    pub fn from_str(s: &str) -> Self {
-        TcpFlags {
+impl FromStr for TcpFlags {
+    type Err = std::convert::Infallible;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(TcpFlags {
             syn: s.contains('S'),
             ack: s.contains('A'),
             fin: s.contains('F'),
             rst: s.contains('R'),
             psh: s.contains('P'),
             urg: s.contains('U'),
-        }
+        })
     }
-    
-    pub fn to_string(&self) -> String {
-        let mut flags = String::new();
-        if self.syn { flags.push('S'); }
-        if self.ack { flags.push('A'); }
-        if self.fin { flags.push('F'); }
-        if self.rst { flags.push('R'); }
-        if self.psh { flags.push('P'); }
-        if self.urg { flags.push('U'); }
-        flags
+}
+
+impl fmt::Display for TcpFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.syn { write!(f, "S")?; }
+        if self.ack { write!(f, "A")?; }
+        if self.fin { write!(f, "F")?; }
+        if self.rst { write!(f, "R")?; }
+        if self.psh { write!(f, "P")?; }
+        if self.urg { write!(f, "U")?; }
+        Ok(())
     }
 }
 
@@ -64,6 +91,11 @@ pub struct TcpdumpParser {
     udp_regex: Regex,
     icmp_regex: Regex,
     generic_regex: Regex,
+    flags_regex: Regex,
+    seq_regex: Regex,
+    ack_regex: Regex,
+    win_regex: Regex,
+    length_regex: Regex,
 }
 
 impl TcpdumpParser {
@@ -81,6 +113,11 @@ impl TcpdumpParser {
             generic_regex: Regex::new(
                 r"(\d{2}:\d{2}:\d{2}\.\d+)\s+IP\s+(\d+\.\d+\.\d+\.\d+)(?:\.(\d+))?\s+>\s+(\d+\.\d+\.\d+\.\d+)(?:\.(\d+))?"
             ).unwrap(),
+            flags_regex: Regex::new(r"Flags \[([^\]]+)\]").unwrap(),
+            seq_regex: Regex::new(r"seq (\d+)").unwrap(),
+            ack_regex: Regex::new(r"ack (\d+)").unwrap(),
+            win_regex: Regex::new(r"win (\d+)").unwrap(),
+            length_regex: Regex::new(r"length (\d+)").unwrap(),
         }
     }
     
@@ -204,9 +241,8 @@ impl TcpdumpParser {
     }
     
     fn extract_tcp_flags(&self, line: &str) -> TcpFlags {
-        let flags_regex = Regex::new(r"Flags \[([^\]]+)\]").unwrap();
-        if let Some(caps) = flags_regex.captures(line) {
-            TcpFlags::from_str(&caps[1])
+        if let Some(caps) = self.flags_regex.captures(line) {
+            caps[1].parse().unwrap()
         } else {
             TcpFlags {
                 syn: false,
@@ -218,59 +254,187 @@ impl TcpdumpParser {
             }
         }
     }
-    
+
     fn extract_tcp_info(&self, line: &str) -> Option<String> {
-        let seq_regex = Regex::new(r"seq (\d+)").unwrap();
-        let ack_regex = Regex::new(r"ack (\d+)").unwrap();
-        let win_regex = Regex::new(r"win (\d+)").unwrap();
-        
         let mut info = String::new();
-        
-        if let Some(caps) = seq_regex.captures(line) {
+
+        if let Some(caps) = self.seq_regex.captures(line) {
             info.push_str(&format!("seq={} ", &caps[1]));
         }
-        
-        if let Some(caps) = ack_regex.captures(line) {
+
+        if let Some(caps) = self.ack_regex.captures(line) {
             info.push_str(&format!("ack={} ", &caps[1]));
         }
-        
-        if let Some(caps) = win_regex.captures(line) {
+
+        if let Some(caps) = self.win_regex.captures(line) {
             info.push_str(&format!("win={}", &caps[1]));
         }
-        
+
         if info.is_empty() {
             None
         } else {
             Some(info.trim().to_string())
         }
     }
-    
+
     fn extract_length(&self, line: &str) -> Option<usize> {
-        let length_regex = Regex::new(r"length (\d+)").unwrap();
-        length_regex.captures(line).and_then(|caps| caps[1].parse().ok())
+        self.length_regex.captures(line).and_then(|caps| caps[1].parse().ok())
     }
     
     fn extract_protocol(&self, line: &str) -> Protocol {
-        if line.to_uppercase().contains("TCP") {
+        let upper = line.to_uppercase();
+        if upper.contains("TCP") {
             Protocol::TCP
-        } else if line.to_uppercase().contains("UDP") {
+        } else if upper.contains("UDP") {
             Protocol::UDP
-        } else if line.to_uppercase().contains("ICMP") {
+        } else if upper.contains("ICMP") {
             Protocol::ICMP
         } else {
             Protocol::Other("Unknown".to_string())
         }
     }
-    
+
     pub fn parse_file(&self, content: &str) -> Result<Vec<Packet>> {
         let mut packets = Vec::new();
-        
-        for line in content.lines() {
-            if let Ok(Some(packet)) = self.parse_line(line) {
-                packets.push(packet);
+        let mut error_count = 0usize;
+
+        for (line_num, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match self.parse_line(line) {
+                Ok(Some(packet)) => packets.push(packet),
+                Ok(None) => {
+                    log::debug!("Line {} did not match any pattern: {}", line_num + 1, trimmed);
+                }
+                Err(e) => {
+                    error_count += 1;
+                    log::warn!("Failed to parse line {}: {} -- error: {}", line_num + 1, trimmed, e);
+                }
             }
         }
-        
+
+        if error_count > 0 {
+            eprintln!("Warning: {} line(s) failed to parse (run with RUST_LOG=warn for details)", error_count);
+        }
+
         Ok(packets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_parser() -> TcpdumpParser {
+        TcpdumpParser::new()
+    }
+
+    #[test]
+    fn test_parse_tcp_syn() {
+        let parser = sample_parser();
+        let line = "14:20:01.234567 IP 192.168.1.100.54321 > 192.168.1.1.80: Flags [S], seq 123456789, win 65535, length 0";
+        let packet = parser.parse_line(line).unwrap().unwrap();
+        assert_eq!(packet.protocol, Protocol::TCP);
+        assert_eq!(packet.source_ip.to_string(), "192.168.1.100");
+        assert_eq!(packet.source_port, Some(54321));
+        assert_eq!(packet.dest_ip.to_string(), "192.168.1.1");
+        assert_eq!(packet.dest_port, Some(80));
+        assert_eq!(packet.length, 0);
+        let flags = packet.flags.unwrap();
+        assert!(flags.syn);
+        assert!(!flags.ack);
+    }
+
+    #[test]
+    fn test_parse_tcp_synack() {
+        let parser = sample_parser();
+        let line = "14:20:01.234568 IP 192.168.1.1.80 > 192.168.1.100.54321: Flags [S.], seq 987654321, ack 123456790, win 65535, length 0";
+        let packet = parser.parse_line(line).unwrap().unwrap();
+        let flags = packet.flags.unwrap();
+        assert!(flags.syn);
+        assert!(flags.ack);
+    }
+
+    #[test]
+    fn test_parse_tcp_push_ack() {
+        let parser = sample_parser();
+        let line = "14:20:01.234570 IP 192.168.1.100.54321 > 192.168.1.1.80: Flags [P.], seq 1:5, ack 1, win 65535, length 4";
+        let packet = parser.parse_line(line).unwrap().unwrap();
+        let flags = packet.flags.unwrap();
+        assert!(flags.psh);
+        assert!(flags.ack);
+        assert!(!flags.syn);
+        assert_eq!(packet.length, 4);
+    }
+
+    #[test]
+    fn test_parse_udp() {
+        let parser = sample_parser();
+        let line = "14:20:02.123456 IP 10.0.0.1.53 > 10.0.0.2.12345: UDP, length 45";
+        let packet = parser.parse_line(line).unwrap().unwrap();
+        assert_eq!(packet.protocol, Protocol::UDP);
+        assert_eq!(packet.source_port, Some(53));
+        assert_eq!(packet.length, 45);
+        assert!(packet.flags.is_none());
+    }
+
+    #[test]
+    fn test_parse_icmp() {
+        let parser = sample_parser();
+        let line = "14:20:02.123459 IP 8.8.8.8 > 192.168.1.100: ICMP echo request, id 1234, seq 1, length 64";
+        let packet = parser.parse_line(line).unwrap().unwrap();
+        assert_eq!(packet.protocol, Protocol::ICMP);
+        assert_eq!(packet.source_ip.to_string(), "8.8.8.8");
+        assert!(packet.source_port.is_none());
+        assert_eq!(packet.length, 64);
+    }
+
+    #[test]
+    fn test_parse_empty_line() {
+        let parser = sample_parser();
+        assert!(parser.parse_line("").unwrap().is_none());
+        assert!(parser.parse_line("   ").unwrap().is_none());
+    }
+
+    #[test]
+    fn test_parse_file_sample() {
+        let parser = sample_parser();
+        let content = std::fs::read_to_string("sample.txt").unwrap();
+        let packets = parser.parse_file(&content).unwrap();
+        assert_eq!(packets.len(), 25);
+    }
+
+    #[test]
+    fn test_tcp_flags_display() {
+        let flags = TcpFlags { syn: true, ack: true, fin: false, rst: false, psh: false, urg: false };
+        assert_eq!(flags.to_string(), "SA");
+    }
+
+    #[test]
+    fn test_protocol_display() {
+        assert_eq!(Protocol::TCP.to_string(), "TCP");
+        assert_eq!(Protocol::UDP.to_string(), "UDP");
+        assert_eq!(Protocol::ICMP.to_string(), "ICMP");
+        assert_eq!(Protocol::Other("GRE".into()).to_string(), "GRE");
+    }
+
+    #[test]
+    fn test_protocol_from_str() {
+        assert_eq!("tcp".parse::<Protocol>().unwrap(), Protocol::TCP);
+        assert_eq!("UDP".parse::<Protocol>().unwrap(), Protocol::UDP);
+        assert_eq!("Icmp".parse::<Protocol>().unwrap(), Protocol::ICMP);
+    }
+
+    #[test]
+    fn test_extract_tcp_info() {
+        let parser = sample_parser();
+        let line = "14:20:01.234568 IP 192.168.1.1.80 > 192.168.1.100.54321: Flags [S.], seq 987654321, ack 123456790, win 65535, length 0";
+        let packet = parser.parse_line(line).unwrap().unwrap();
+        let info = packet.info.unwrap();
+        assert!(info.contains("seq=987654321"));
+        assert!(info.contains("ack=123456790"));
+        assert!(info.contains("win=65535"));
     }
 }

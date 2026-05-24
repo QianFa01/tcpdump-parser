@@ -27,12 +27,7 @@ pub fn print_packets_table(packets: &[Packet]) {
         .iter()
         .map(|p| PacketRow {
             time: p.timestamp.format("%H:%M:%S%.3f").to_string(),
-            protocol: match &p.protocol {
-                crate::parser::Protocol::TCP => "TCP".to_string(),
-                crate::parser::Protocol::UDP => "UDP".to_string(),
-                crate::parser::Protocol::ICMP => "ICMP".to_string(),
-                crate::parser::Protocol::Other(n) => n.clone(),
-            },
+            protocol: p.protocol.to_string(),
             source: if let Some(port) = p.source_port {
                 format!("{}:{}", p.source_ip, port)
             } else {
@@ -107,18 +102,17 @@ pub fn print_stats(stats: &Stats) {
     
     println!("Top Connections:");
     for (i, conn) in stats.connections.iter().enumerate().take(10) {
-        let src = if let Some(sp) = conn.source_port {
-            format!("{}:{}", conn.source_ip, sp)
-        } else {
-            conn.source_ip.clone()
-        };
-        let dst = if let Some(dp) = conn.dest_port {
-            format!("{}:{}", conn.dest_ip, dp)
-        } else {
-            conn.dest_ip.clone()
-        };
-        println!("  {}. {} -> {} [{}] {} packets, {} bytes",
-            i + 1, src, dst, conn.protocol, conn.packet_count, conn.total_bytes);
+        println!(
+            "  {}. {} <-> {} [{}] {} packets ({} fwd, {} rev), {} bytes",
+            i + 1,
+            conn.endpoint_a,
+            conn.endpoint_b,
+            conn.protocol,
+            conn.packet_count,
+            conn.packets_a_to_b,
+            conn.packets_b_to_a,
+            conn.total_bytes
+        );
     }
 }
 
@@ -164,27 +158,76 @@ pub fn export_json<T: serde::Serialize>(data: &T) -> Result<String> {
 }
 
 pub fn export_csv(packets: &[Packet]) -> String {
-    let mut csv = String::from("timestamp,source_ip,source_port,dest_ip,dest_port,protocol,length,flags\n");
-    
+    let mut csv = String::from("timestamp,source_ip,source_port,dest_ip,dest_port,protocol,length,flags,info\n");
+
     for packet in packets {
         let flags = packet.flags.as_ref().map(|f| f.to_string()).unwrap_or_default();
+        let info = packet.info.as_ref().map(|i| i.as_str()).unwrap_or("");
+        let info_escaped = if info.contains(',') || info.contains('"') {
+            format!("\"{}\"", info.replace('"', "\"\""))
+        } else {
+            info.to_string()
+        };
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{}\n",
             packet.timestamp.to_rfc3339(),
             packet.source_ip,
             packet.source_port.unwrap_or(0),
             packet.dest_ip,
             packet.dest_port.unwrap_or(0),
-            match &packet.protocol {
-                crate::parser::Protocol::TCP => "TCP",
-                crate::parser::Protocol::UDP => "UDP",
-                crate::parser::Protocol::ICMP => "ICMP",
-                crate::parser::Protocol::Other(n) => n.as_str(),
-            },
+            packet.protocol,
             packet.length,
-            flags
+            flags,
+            info_escaped
         ));
     }
-    
+
     csv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::TcpdumpParser;
+
+    fn parse_sample() -> Vec<crate::parser::Packet> {
+        let parser = TcpdumpParser::new();
+        let content = std::fs::read_to_string("sample.txt").unwrap();
+        parser.parse_file(&content).unwrap()
+    }
+
+    #[test]
+    fn test_csv_has_info_column() {
+        let packets = parse_sample();
+        let csv = export_csv(&packets);
+        let header = csv.lines().next().unwrap();
+        assert!(header.contains("info"), "CSV header should include info column");
+    }
+
+    #[test]
+    fn test_csv_row_count() {
+        let packets = parse_sample();
+        let csv = export_csv(&packets);
+        // header + 25 data rows
+        assert_eq!(csv.lines().count(), 26);
+    }
+
+    #[test]
+    fn test_csv_fields_not_empty() {
+        let packets = parse_sample();
+        let csv = export_csv(&packets);
+        for line in csv.lines().skip(1) {
+            let fields: Vec<&str> = line.split(',').collect();
+            assert!(fields.len() >= 9, "Each CSV row should have 9 fields");
+            assert!(!fields[0].is_empty(), "timestamp should not be empty");
+        }
+    }
+
+    #[test]
+    fn test_json_roundtrip() {
+        let packets = parse_sample();
+        let json = export_json(&packets).unwrap();
+        let deserialized: Vec<crate::parser::Packet> = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.len(), packets.len());
+    }
 }
